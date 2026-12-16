@@ -1317,95 +1317,97 @@ class RdpApiClient(
         }
     }
 
-    private fun parseServerGraphs(root: JsonElement, timeframe: MetricTimeframe): ServerGraphs {
-        val obj = root.extractObject("graphs", "metrics", "data", "stats", fallbackToRoot = true)
-
-        // 1) Try row-oriented RRD array (Proxmox / tabular time-series)
-        val dataArray = root.extractArray("data", "graphs", "points", "rrd", "rrddata", "metrics", "stats")
-            .ifEmpty { obj?.extractArray("data", "points", "rrd", "rrddata", "items").orEmpty() }
-
-        if (dataArray.isNotEmpty() && dataArray.any { it is JsonObject }) {
-            val rawCpu = mutableListOf<MetricPoint>()
-            var cpuExplicitPercent = false
-            val confirmedMemPct = mutableListOf<MetricPoint>()
-            val unscaledMem = mutableListOf<MetricPoint>()
-            var memExplicitPercent = false
-            val rawNetIn = mutableListOf<MetricPoint>()
-            val rawNetOut = mutableListOf<MetricPoint>()
-
-            dataArray.forEachIndexed { idx, el ->
-                val p = el.asObjOrNull() ?: return@forEachIndexed
-                val ts = parseTimestamp(p["time"])
-                    ?: parseTimestamp(p["timestamp"])
-                    ?: parseTimestamp(p["t"])
-                    ?: idx.toLong()
-
-                val cpuPair = p.numWithKey("cpu", "cpu_usage", "cpu_percent", "usage")
-                if (cpuPair != null && cpuPair.second.isFinite()) {
-                    if (cpuPair.first.contains("percent", ignoreCase = true)) cpuExplicitPercent = true
-                    rawCpu.add(MetricPoint(ts, cpuPair.second.coerceAtLeast(0f)))
-                }
-
-                val memPair = p.numWithKey("mem", "memory", "memused", "ram", "memory_usage", "mem_percent")
-                val maxMem = p.num("maxmem", "maxmemory", "memtotal", "total_memory")
-                if (memPair != null && memPair.second.isFinite()) {
-                    val memUsed = memPair.second
-                    if (memPair.first.contains("percent", ignoreCase = true)) memExplicitPercent = true
-                    when {
-                        maxMem != null && maxMem > 0f -> {
-                            confirmedMemPct.add(MetricPoint(ts, ((memUsed / maxMem) * 100f).coerceIn(0f, 100f)))
-                        }
-                        memUsed in 0f..100f -> {
-                            unscaledMem.add(MetricPoint(ts, memUsed))
-                        }
-                        // If memUsed > 100 and maxMem is absent, it is raw bytes/MB without a denominator;
-                        // do not fabricate a percentage.
-                    }
-                }
-
-                val ni = p.num("netin", "net_in", "network_in", "rx", "inbound", "in")
-                if (ni != null && ni.isFinite()) {
-                    rawNetIn.add(MetricPoint(ts, ni.coerceAtLeast(0f)))
-                }
-
-                val no = p.num("netout", "net_out", "network_out", "tx", "outbound", "out")
-                if (no != null && no.isFinite()) {
-                    rawNetOut.add(MetricPoint(ts, no.coerceAtLeast(0f)))
-                }
+    private fun parseNumericElement(el: JsonElement?): Float? {
+        if (el == null || el is JsonNull) return null
+        return when (el) {
+            is JsonPrimitive -> {
+                el.floatOrNull?.takeIf { it.isFinite() }
+                    ?: el.content.trim().removeSuffix("%").trim().toFloatOrNull()?.takeIf { it.isFinite() }
             }
-
-            val cpu = normalizePercentSeries(rawCpu, cpuExplicitPercent)
-            val mem = if (confirmedMemPct.isNotEmpty()) {
-                confirmedMemPct
-            } else {
-                normalizePercentSeries(unscaledMem, memExplicitPercent)
+            is JsonObject -> {
+                el.num("value", "y", "usage", "percent", "val", "avg", "current", "max", "bytes")
             }
-
-            if (cpu.isNotEmpty() || mem.isNotEmpty() || rawNetIn.isNotEmpty() || rawNetOut.isNotEmpty()) {
-                val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawNetIn, rawNetOut)
-                return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
-            }
+            else -> null
         }
+    }
 
-        // 2) Try series-oriented object (e.g. { cpu: [...], memory: [...], network: { incoming: [...], outgoing: [...] } })
+    private fun parseMetricName(raw: String): String? {
+        val k = raw.trim().lowercase(Locale.US)
+        return when {
+            k in setOf("cpu", "cpu_usage", "cpu_percent", "cpuusage", "processor") -> "cpu"
+            k in setOf("mem", "memory", "ram", "memused", "memory_usage", "mem_percent", "ram_usage") -> "mem"
+            k in setOf("netin", "net_in", "network_in", "rx", "inbound", "incoming", "in", "bandwidth_in") -> "netin"
+            k in setOf("netout", "net_out", "network_out", "tx", "outbound", "outgoing", "out", "bandwidth_out") -> "netout"
+            else -> null
+        }
+    }
+
+    private fun describeGraphShape(root: JsonElement): String {
+        val rootObj = root.asObjOrNull() ?: return "No metrics (root=${root::class.simpleName})"
+        val rootKeys = rootObj.keys.take(6).joinToString(",")
+        val dataEl = rootObj["data"] ?: rootObj["graphs"]
+        val dataDesc = when (dataEl) {
+            null, is JsonNull -> "null"
+            is JsonArray -> {
+                val first = dataEl.firstOrNull()
+                val firstDesc = when (first) {
+                    null -> "empty"
+                    is JsonObject -> "obj[${first.keys.take(6).joinToString(",")}]"
+                    is JsonArray -> "arr[${first.size}]"
+                    is JsonPrimitive -> "prim"
+                }
+                "arr[${dataEl.size}]($firstDesc)"
+            }
+            is JsonObject -> {
+                val firstKey = dataEl.keys.firstOrNull()
+                val firstVal = firstKey?.let { dataEl[it] }
+                val valDesc = when (firstVal) {
+                    is JsonArray -> "arr[${firstVal.size}]"
+                    is JsonObject -> "obj[${firstVal.keys.take(4).joinToString(",")}]"
+                    else -> firstVal?.let { it::class.simpleName } ?: "null"
+                }
+                "obj[${dataEl.keys.take(5).joinToString(",")}]($firstKey:$valDesc)"
+            }
+            else -> "prim"
+        }
+        return if (dataEl is JsonArray && dataEl.isEmpty()) {
+            "No metrics returned by API for this period"
+        } else {
+            "Unrecognized graph format: root=[$rootKeys] data=$dataDesc"
+        }
+    }
+
+    private fun parseServerGraphs(root: JsonElement, timeframe: MetricTimeframe): ServerGraphs {
+        val rootObj = root.asObjOrNull()
+        val declaredMetrics: List<String> = (rootObj?.get("metrics") as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.content?.trim()?.lowercase(Locale.US) }
+            .orEmpty()
+
+        val obj = root.extractObject("data", "graphs", "stats", fallbackToRoot = true)
         val timestamps = obj?.extractTimestamps().orEmpty()
+            .ifEmpty { rootObj?.extractTimestamps().orEmpty() }
 
-        fun parseSeriesArray(arr: JsonArray, isPercent: Boolean, explicitPercentKey: Boolean): List<MetricPoint> {
+        fun parseSeriesArray(
+            arr: JsonArray,
+            isPercent: Boolean,
+            explicitPercentKey: Boolean,
+            tsOverride: List<Long> = timestamps
+        ): List<MetricPoint> {
             val confirmedPoints = mutableListOf<MetricPoint>()
             val rawPoints = mutableListOf<MetricPoint>()
             var hadRatioWithMax = false
 
             arr.forEachIndexed { idx, item ->
-                val defaultTs = timestamps.getOrNull(idx) ?: idx.toLong()
+                val defaultTs = tsOverride.getOrNull(idx) ?: idx.toLong()
                 when (item) {
-                    is JsonPrimitive -> item.floatOrNull?.takeIf { it.isFinite() }?.let { raw ->
+                    is JsonPrimitive -> parseNumericElement(item)?.let { raw ->
                         rawPoints.add(MetricPoint(defaultTs, raw.coerceAtLeast(0f)))
                     }
                     is JsonArray -> {
                         if (item.size >= 2) {
                             val t = parseTimestamp(item[0]) ?: defaultTs
-                            val raw = (item[1] as? JsonPrimitive)?.floatOrNull
-                            if (raw != null && raw.isFinite()) {
+                            val raw = parseNumericElement(item[1])
+                            if (raw != null) {
                                 rawPoints.add(MetricPoint(t, raw.coerceAtLeast(0f)))
                             }
                         }
@@ -1416,7 +1418,9 @@ class RdpApiClient(
                         if (!raw.isFinite()) return@forEachIndexed
                         val t = parseTimestamp(item["timestamp"])
                             ?: parseTimestamp(item["time"])
+                            ?: parseTimestamp(item["t"])
                             ?: parseTimestamp(item["x"])
+                            ?: parseTimestamp(item["date"])
                             ?: defaultTs
                         val maxRef = item.num("max", "maxmem", "total")
                         if (isPercent && maxRef != null && maxRef > 0f && raw > 100f) {
@@ -1438,11 +1442,198 @@ class RdpApiClient(
             }
         }
 
+        fun parseSeriesElement(el: JsonElement?, isPercent: Boolean, explicitPercentKey: Boolean): List<MetricPoint> {
+            return when (el) {
+                is JsonArray -> parseSeriesArray(el, isPercent, explicitPercentKey)
+                is JsonObject -> {
+                    val innerTs = el.extractTimestamps().ifEmpty { timestamps }
+                    val innerArr = (el["values"] ?: el["data"] ?: el["points"] ?: el["series"]) as? JsonArray
+                    if (innerArr != null) {
+                        parseSeriesArray(innerArr, isPercent, explicitPercentKey, innerTs)
+                    } else {
+                        // Timestamp-keyed map: {"1734340000": 0.12, ...}
+                        val mapped = el.entries.mapNotNull { (k, v) ->
+                            val t = parseTimestamp(JsonPrimitive(k)) ?: return@mapNotNull null
+                            val num = parseNumericElement(v) ?: return@mapNotNull null
+                            MetricPoint(t, num.coerceAtLeast(0f))
+                        }.sortedBy { it.timestamp }
+                        if (isPercent) normalizePercentSeries(mapped, explicitPercentKey) else mapped
+                    }
+                }
+                else -> emptyList()
+            }
+        }
+
+        fun parseRowObjects(rows: List<Pair<Long?, JsonObject>>): ServerGraphs? {
+            val rawCpu = mutableListOf<MetricPoint>()
+            var cpuExplicitPercent = false
+            val confirmedMemPct = mutableListOf<MetricPoint>()
+            val unscaledMem = mutableListOf<MetricPoint>()
+            var memExplicitPercent = false
+            val rawNetIn = mutableListOf<MetricPoint>()
+            val rawNetOut = mutableListOf<MetricPoint>()
+
+            rows.forEachIndexed { idx, (overrideTs, rowObj) ->
+                val p = rowObj["values"]?.asObjOrNull() ?: rowObj["metrics"]?.asObjOrNull() ?: rowObj
+                val ts = overrideTs
+                    ?: parseTimestamp(rowObj["time"])
+                    ?: parseTimestamp(rowObj["timestamp"])
+                    ?: parseTimestamp(rowObj["t"])
+                    ?: parseTimestamp(rowObj["date"])
+                    ?: parseTimestamp(p["time"])
+                    ?: parseTimestamp(p["timestamp"])
+                    ?: idx.toLong()
+
+                val cpuPair = p.numWithKey("cpu", "cpu_usage", "cpu_percent", "usage")
+                if (cpuPair != null && cpuPair.second.isFinite()) {
+                    if (cpuPair.first.contains("percent", ignoreCase = true)) cpuExplicitPercent = true
+                    rawCpu.add(MetricPoint(ts, cpuPair.second.coerceAtLeast(0f)))
+                }
+
+                val memPair = p.numWithKey("mem", "memory", "memused", "ram", "memory_usage", "mem_percent")
+                val maxMem = p.num("maxmem", "maxmemory", "memtotal", "total_memory")
+                if (memPair != null && memPair.second.isFinite()) {
+                    val memUsed = memPair.second
+                    if (memPair.first.contains("percent", ignoreCase = true)) memExplicitPercent = true
+                    when {
+                        maxMem != null && maxMem > 0f -> {
+                            confirmedMemPct.add(MetricPoint(ts, ((memUsed / maxMem) * 100f).coerceIn(0f, 100f)))
+                        }
+                        memUsed in 0f..100f -> {
+                            unscaledMem.add(MetricPoint(ts, memUsed))
+                        }
+                    }
+                }
+
+                val ni = p.num("netin", "net_in", "network_in", "rx", "inbound", "incoming", "in")
+                if (ni != null && ni.isFinite()) {
+                    rawNetIn.add(MetricPoint(ts, ni.coerceAtLeast(0f)))
+                }
+
+                val no = p.num("netout", "net_out", "network_out", "tx", "outbound", "outgoing", "out")
+                if (no != null && no.isFinite()) {
+                    rawNetOut.add(MetricPoint(ts, no.coerceAtLeast(0f)))
+                }
+            }
+
+            val cpu = normalizePercentSeries(rawCpu, cpuExplicitPercent)
+            val mem = if (confirmedMemPct.isNotEmpty()) {
+                confirmedMemPct
+            } else {
+                normalizePercentSeries(unscaledMem, memExplicitPercent)
+            }
+
+            if (cpu.isEmpty() && mem.isEmpty() && rawNetIn.isEmpty() && rawNetOut.isEmpty()) return null
+            val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawNetIn, rawNetOut)
+            return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
+        }
+
+        // 1) Inspect top-level data/graphs array
+        val dataArray = root.extractArray("data", "graphs", "points", "rrd", "rrddata", "stats")
+            .ifEmpty { obj?.extractArray("data", "points", "rrd", "rrddata", "items").orEmpty() }
+
+        if (dataArray.isNotEmpty()) {
+            // 1a) Array of named series objects: [{ "metric"|"name"|"key": "cpu", "data"|"points"|"values": [...] }]
+            val seriesObjects = dataArray.mapNotNull { it.asObjOrNull() }
+            if (seriesObjects.any { it.hasAnyKey("metric", "name", "key", "type") && it.hasAnyKey("data", "points", "values", "series") }) {
+                var cpu = emptyList<MetricPoint>()
+                var mem = emptyList<MetricPoint>()
+                var rawIn = emptyList<MetricPoint>()
+                var rawOut = emptyList<MetricPoint>()
+                seriesObjects.forEach { sObj ->
+                    val rawName = sObj.str("metric") ?: sObj.str("name") ?: sObj.str("key") ?: sObj.str("type") ?: return@forEach
+                    val bucket = parseMetricName(rawName) ?: return@forEach
+                    val payloadEl = sObj["data"] ?: sObj["points"] ?: sObj["values"] ?: sObj["series"]
+                    val isPct = bucket == "cpu" || bucket == "mem"
+                    val pts = parseSeriesElement(payloadEl, isPct, rawName.contains("percent", ignoreCase = true))
+                    when (bucket) {
+                        "cpu" -> if (pts.isNotEmpty()) cpu = pts
+                        "mem" -> if (pts.isNotEmpty()) mem = pts
+                        "netin" -> if (pts.isNotEmpty()) rawIn = pts
+                        "netout" -> if (pts.isNotEmpty()) rawOut = pts
+                    }
+                }
+                if (cpu.isNotEmpty() || mem.isNotEmpty() || rawIn.isNotEmpty() || rawOut.isNotEmpty()) {
+                    val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawIn, rawOut)
+                    return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
+                }
+            }
+
+            // 1b) Row-oriented RRD objects: [{ "time": ..., "cpu": ..., "mem": ..., "netin": ..., "netout": ... }]
+            if (seriesObjects.isNotEmpty()) {
+                parseRowObjects(seriesObjects.map { null to it })?.let { return it }
+            }
+
+            // 1c) Columnar array-of-arrays using `metrics` header (e.g. [[ts, cpu, mem, netin, netout], ...])
+            val nestedArrays = dataArray.mapNotNull { it as? JsonArray }
+            if (nestedArrays.isNotEmpty() && declaredMetrics.isNotEmpty()) {
+                // Case i: data has one sub-array per declared metric (each sub-array is a series)
+                if (nestedArrays.size == declaredMetrics.size && nestedArrays.any { sub -> sub.any { it is JsonArray || it is JsonObject } }) {
+                    var cpu = emptyList<MetricPoint>()
+                    var mem = emptyList<MetricPoint>()
+                    var rawIn = emptyList<MetricPoint>()
+                    var rawOut = emptyList<MetricPoint>()
+                    declaredMetrics.forEachIndexed { idx, rawName ->
+                        val bucket = parseMetricName(rawName) ?: return@forEachIndexed
+                        val isPct = bucket == "cpu" || bucket == "mem"
+                        val pts = parseSeriesArray(nestedArrays[idx], isPct, rawName.contains("percent", ignoreCase = true))
+                        when (bucket) {
+                            "cpu" -> cpu = pts
+                            "mem" -> mem = pts
+                            "netin" -> rawIn = pts
+                            "netout" -> rawOut = pts
+                        }
+                    }
+                    if (cpu.isNotEmpty() || mem.isNotEmpty() || rawIn.isNotEmpty() || rawOut.isNotEmpty()) {
+                        val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawIn, rawOut)
+                        return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
+                    }
+                } else {
+                    // Case ii: each sub-array is a row: [ts, m0, m1, ...] or [m0, m1, ...]
+                    val rawCpu = mutableListOf<MetricPoint>()
+                    val rawMem = mutableListOf<MetricPoint>()
+                    val rawIn = mutableListOf<MetricPoint>()
+                    val rawOut = mutableListOf<MetricPoint>()
+                    nestedArrays.forEachIndexed { idx, row ->
+                        val hasLeadingTs = row.size == declaredMetrics.size + 1
+                        val ts = if (hasLeadingTs) parseTimestamp(row[0]) ?: idx.toLong() else idx.toLong()
+                        val offset = if (hasLeadingTs) 1 else 0
+                        declaredMetrics.forEachIndexed { mIdx, rawName ->
+                            val value = parseNumericElement(row.getOrNull(mIdx + offset)) ?: return@forEachIndexed
+                            when (parseMetricName(rawName)) {
+                                "cpu" -> rawCpu.add(MetricPoint(ts, value.coerceAtLeast(0f)))
+                                "mem" -> if (value in 0f..100f) rawMem.add(MetricPoint(ts, value))
+                                "netin" -> rawIn.add(MetricPoint(ts, value.coerceAtLeast(0f)))
+                                "netout" -> rawOut.add(MetricPoint(ts, value.coerceAtLeast(0f)))
+                            }
+                        }
+                    }
+                    val cpu = normalizePercentSeries(rawCpu, false)
+                    val mem = normalizePercentSeries(rawMem, false)
+                    if (cpu.isNotEmpty() || mem.isNotEmpty() || rawIn.isNotEmpty() || rawOut.isNotEmpty()) {
+                        val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawIn, rawOut)
+                        return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
+                    }
+                }
+            }
+        }
+
+        // 2) Timestamp-keyed object of row objects: { "1734340000": { "cpu": ..., "mem": ... } }
+        if (obj != null && obj.values.any { it is JsonObject } && obj.keys.any { parseTimestamp(JsonPrimitive(it)) != null }) {
+            val rows = obj.entries.mapNotNull { (k, v) ->
+                val ts = parseTimestamp(JsonPrimitive(k)) ?: return@mapNotNull null
+                val row = v.asObjOrNull() ?: return@mapNotNull null
+                ts to row
+            }.sortedBy { it.first }
+            parseRowObjects(rows)?.let { return it }
+        }
+
+        // 3) Series-oriented object: { cpu: [...] | {...}, mem: [...], netin: [...], netout: [...], network: { incoming, outgoing } }
         fun extractSeries(container: JsonObject?, isPercent: Boolean, vararg keys: String): List<MetricPoint> {
             if (container == null) return emptyList()
             for (k in keys) {
-                val arr = container[k] as? JsonArray ?: continue
-                val pts = parseSeriesArray(arr, isPercent, k.contains("percent", ignoreCase = true))
+                val el = container[k] ?: continue
+                val pts = parseSeriesElement(el, isPercent, k.contains("percent", ignoreCase = true))
                 if (pts.isNotEmpty()) return pts
             }
             return emptyList()
@@ -1460,7 +1651,7 @@ class RdpApiClient(
             .ifEmpty { extractSeries(netObj, false, "outgoing", "outbound", "out", "tx", "net_out") }
 
         val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawNetIn, rawNetOut)
-        return ServerGraphs(
+        val result = ServerGraphs(
             timeframe = timeframe,
             cpu = cpu,
             memory = mem,
@@ -1468,6 +1659,11 @@ class RdpApiClient(
             netOut = scaledOut,
             netUnit = unit
         )
+        return if (result.hasAnyData) {
+            result
+        } else {
+            result.copy(diagnosticHint = describeGraphShape(root))
+        }
     }
 
     private fun scaleNetworkSeries(

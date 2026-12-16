@@ -152,7 +152,8 @@ data class ServerGraphs(
     val memory: List<MetricPoint>,
     val netIn: List<MetricPoint>,
     val netOut: List<MetricPoint>,
-    val netUnit: String = "MB/s"
+    val netUnit: String = "MB/s",
+    val diagnosticHint: String? = null
 ) {
     val hasAnyData: Boolean
         get() = cpu.isNotEmpty() || memory.isNotEmpty() || netIn.isNotEmpty() || netOut.isNotEmpty()

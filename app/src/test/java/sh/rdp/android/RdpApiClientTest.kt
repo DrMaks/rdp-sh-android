@@ -205,6 +205,79 @@ class RdpApiClientTest {
     }
 
     @Test
+    fun getServerGraphsParsesColumnarArraysNamedSeriesAndTimestampMaps() = runBlocking {
+        val api = RdpApiClient(apiKeyProvider = { "test-api-key-123456" }, baseUrl = baseUrl)
+
+        // Format A: columnar array of arrays keyed by `metrics` header
+        respond(
+            "/api/v1/servers/10/graphs/hour",
+            200,
+            """
+            {
+              "status": true,
+              "metrics": ["cpu", "mem", "netin", "netout"],
+              "timeframe": "hour",
+              "data": [
+                [1734340000, 0.2, 40, 2048, 1024],
+                [1734340060, 0.5, 45, 4096, 2048]
+              ]
+            }
+            """.trimIndent()
+        )
+        val col = api.getServerGraphs("10", MetricTimeframe.HOUR_1)
+        assertEquals(20f, col.cpu[0].value, 0.01f)
+        assertEquals(45f, col.memory[1].value, 0.01f)
+        assertEquals("KB/s", col.netUnit)
+        assertEquals(2f, col.netIn[0].value, 0.01f)
+
+        // Format B: array of named series objects
+        respond(
+            "/api/v1/servers/11/graphs/day",
+            200,
+            """
+            {
+              "status": true,
+              "data": [
+                {"metric": "cpu", "points": [[1734340000, 14.5], [1734343600, 22.0]]},
+                {"metric": "mem", "points": [[1734340000, 61.0], [1734343600, 63.0]]}
+              ]
+            }
+            """.trimIndent()
+        )
+        val named = api.getServerGraphs("11", MetricTimeframe.HOURS_24)
+        assertEquals(14.5f, named.cpu[0].value, 0.01f)
+        assertEquals(63f, named.memory[1].value, 0.01f)
+
+        // Format C: object keyed by metric -> timestamp map
+        respond(
+            "/api/v1/servers/12/graphs/week",
+            200,
+            """
+            {
+              "status": true,
+              "data": {
+                "cpu": {"1734340000": 0.15, "1734343600": 0.35},
+                "mem": {"1734340000": 50, "1734343600": 55}
+              }
+            }
+            """.trimIndent()
+        )
+        val mapped = api.getServerGraphs("12", MetricTimeframe.DAYS_7)
+        assertEquals(15f, mapped.cpu[0].value, 0.01f)
+        assertEquals(55f, mapped.memory[1].value, 0.01f)
+
+        // Format D: empty array reports diagnostic hint
+        respond(
+            "/api/v1/servers/13/graphs/month",
+            200,
+            """{"status": true, "metrics": ["cpu"], "timeframe": "month", "data": []}"""
+        )
+        val empty = api.getServerGraphs("13", MetricTimeframe.DAYS_30)
+        assertFalse(empty.hasAnyData)
+        assertTrue(empty.diagnosticHint?.contains("No metrics returned", ignoreCase = true) == true)
+    }
+
+    @Test
     fun getDistrosPlansRegionIpChangesAndIpv6ParseOfficialSchemas() = runBlocking {
         respond("/api/v1/distros", 200, """[{"id":12,"description":"Ubuntu 24.04 LTS"},{"id":99,"description":"Windows Server 2025"}]""")
         respond("/api/v1/plans", 200, """[{"id":1,"cores":2,"price":10,"title":"RDP-40-2C-6M","memory":6,"storage":40}]""")

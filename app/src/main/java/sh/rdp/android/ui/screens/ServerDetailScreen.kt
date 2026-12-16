@@ -565,7 +565,7 @@ fun ServerDetailScreen(
                                         points = series,
                                         metricKind = state.selectedMetric,
                                         unitOverride = unit,
-                                        errorMessage = state.graphsError,
+                                        errorMessage = state.graphsError ?: state.serverGraphs?.diagnosticHint,
                                         onRetry = onRetryGraphs
                                     )
                                 }
