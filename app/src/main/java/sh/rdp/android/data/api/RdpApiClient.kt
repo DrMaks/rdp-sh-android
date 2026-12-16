@@ -1290,8 +1290,11 @@ class RdpApiClient(
 
     private fun parseTimestamp(el: JsonElement?): Long? {
         val p = el as? JsonPrimitive ?: return null
-        p.longOrNull?.let { return it }
-        p.doubleOrNull?.takeIf { it.isFinite() }?.let { return it.toLong() }
+        val numeric = p.longOrNull
+            ?: p.doubleOrNull?.takeIf { it.isFinite() }?.toLong()
+        if (numeric != null) {
+            return if (numeric > 10_000_000_000L) numeric / 1000L else numeric
+        }
         val text = p.content.trim()
         if (text.isEmpty()) return null
         return runCatching { Instant.parse(text).epochSecond }.getOrNull()
@@ -1464,9 +1467,12 @@ class RdpApiClient(
             }
         }
 
-        fun parseRowObjects(rows: List<Pair<Long?, JsonObject>>): ServerGraphs? {
+        fun parseRowObjects(
+            rows: List<Pair<Long?, JsonObject>>,
+            cpuAlreadyPercent: Boolean = false
+        ): ServerGraphs? {
             val rawCpu = mutableListOf<MetricPoint>()
-            var cpuExplicitPercent = false
+            var cpuExplicitPercent = cpuAlreadyPercent
             val confirmedMemPct = mutableListOf<MetricPoint>()
             val unscaledMem = mutableListOf<MetricPoint>()
             var memExplicitPercent = false
@@ -1516,15 +1522,17 @@ class RdpApiClient(
                 }
             }
 
-            val cpu = normalizePercentSeries(rawCpu, cpuExplicitPercent)
-            val mem = if (confirmedMemPct.isNotEmpty()) {
+            val cpu = normalizePercentSeries(rawCpu, cpuExplicitPercent).sortedBy { it.timestamp }
+            val mem = (if (confirmedMemPct.isNotEmpty()) {
                 confirmedMemPct
             } else {
                 normalizePercentSeries(unscaledMem, memExplicitPercent)
-            }
+            }).sortedBy { it.timestamp }
+            val sortedIn = rawNetIn.sortedBy { it.timestamp }
+            val sortedOut = rawNetOut.sortedBy { it.timestamp }
 
-            if (cpu.isEmpty() && mem.isEmpty() && rawNetIn.isEmpty() && rawNetOut.isEmpty()) return null
-            val (scaledIn, scaledOut, unit) = scaleNetworkSeries(rawNetIn, rawNetOut)
+            if (cpu.isEmpty() && mem.isEmpty() && sortedIn.isEmpty() && sortedOut.isEmpty()) return null
+            val (scaledIn, scaledOut, unit) = scaleNetworkSeries(sortedIn, sortedOut)
             return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
         }
 
@@ -1564,8 +1572,18 @@ class RdpApiClient(
                 parseRowObjects(seriesObjects.map { null to it })?.let { return it }
             }
 
-            // 1c) Columnar array-of-arrays using `metrics` header (e.g. [[ts, cpu, mem, netin, netout], ...])
+            // 1c) RDP.sh tuple array: [[timestampMs, {"time": ..., "cpu": ..., "mem": ..., "maxmem": ..., "netin": ..., "netout": ...}], ...]
             val nestedArrays = dataArray.mapNotNull { it as? JsonArray }
+            if (nestedArrays.any { it.size >= 2 && it[1] is JsonObject }) {
+                val tupleRows = nestedArrays.mapNotNull { tuple ->
+                    val rowObj = tuple.getOrNull(1)?.asObjOrNull() ?: return@mapNotNull null
+                    val ts = parseTimestamp(tuple.getOrNull(0))
+                    ts to rowObj
+                }
+                parseRowObjects(tupleRows, cpuAlreadyPercent = true)?.let { return it }
+            }
+
+            // 1d) Columnar array-of-arrays using `metrics` header (e.g. [[ts, cpu, mem, netin, netout], ...])
             if (nestedArrays.isNotEmpty() && declaredMetrics.isNotEmpty()) {
                 // Case i: data has one sub-array per declared metric (each sub-array is a series)
                 if (nestedArrays.size == declaredMetrics.size && nestedArrays.any { sub -> sub.any { it is JsonArray || it is JsonObject } }) {
@@ -1589,12 +1607,15 @@ class RdpApiClient(
                         return ServerGraphs(timeframe, cpu, mem, scaledIn, scaledOut, netUnit = unit)
                     }
                 } else {
-                    // Case ii: each sub-array is a row: [ts, m0, m1, ...] or [m0, m1, ...]
+                    // Case ii: each sub-array is a numeric row: [ts, m0, m1, ...] or [m0, m1, ...]
                     val rawCpu = mutableListOf<MetricPoint>()
                     val rawMem = mutableListOf<MetricPoint>()
                     val rawIn = mutableListOf<MetricPoint>()
                     val rawOut = mutableListOf<MetricPoint>()
                     nestedArrays.forEachIndexed { idx, row ->
+                        if (row.size != declaredMetrics.size && row.size != declaredMetrics.size + 1) {
+                            return@forEachIndexed
+                        }
                         val hasLeadingTs = row.size == declaredMetrics.size + 1
                         val ts = if (hasLeadingTs) parseTimestamp(row[0]) ?: idx.toLong() else idx.toLong()
                         val offset = if (hasLeadingTs) 1 else 0

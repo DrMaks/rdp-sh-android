@@ -278,6 +278,89 @@ class RdpApiClientTest {
     }
 
     @Test
+    fun getServerGraphsParsesRealRdpShTupleFormatAndIdleCpu() = runBlocking {
+        val api = RdpApiClient(apiKeyProvider = { "test-api-key-123456" }, baseUrl = baseUrl)
+
+        // Exact production RDP.sh payload: data is [[epochMillis, rrdMetricsObject], ...]
+        respond(
+            "/api/v1/servers/55/graphs/day",
+            200,
+            """
+            {
+              "status": true,
+              "metrics": ["cpu", "mem", "netin", "netout"],
+              "timeframe": "day",
+              "data": [
+                [
+                  1797328380000,
+                  {
+                    "mem": 675225600,
+                    "maxcpu": 1,
+                    "maxmem": 1073741824,
+                    "time": 1797328380,
+                    "netout": 113263.045,
+                    "netin": 138483.318333333,
+                    "cpu": 6.677978288531341
+                  }
+                ],
+                [
+                  1797334800000,
+                  {
+                    "mem": 710534553.6,
+                    "maxcpu": 1,
+                    "maxmem": 1073741824,
+                    "time": 1797334800,
+                    "netout": 6271024.90333333,
+                    "netin": 2596411.415,
+                    "cpu": 15.8890775914838
+                  }
+                ]
+              ]
+            }
+            """.trimIndent()
+        )
+        val day = api.getServerGraphs("55", MetricTimeframe.HOURS_24)
+        assertEquals(2, day.cpu.size)
+        assertEquals(1797328380L, day.cpu[0].timestamp)
+        assertEquals(6.678f, day.cpu[0].value, 0.01f)
+        assertEquals(15.889f, day.cpu[1].value, 0.01f)
+
+        assertEquals(2, day.memory.size)
+        assertEquals(62.885f, day.memory[0].value, 0.05f)
+        assertEquals(66.174f, day.memory[1].value, 0.05f)
+
+        assertEquals("MB/s", day.netUnit)
+        assertEquals(2, day.netIn.size)
+        assertEquals(2, day.netOut.size)
+        assertEquals(2.476f, day.netIn[1].value, 0.02f)
+        assertEquals(5.980f, day.netOut[1].value, 0.02f)
+
+        // Idle server (< 1% CPU) in tuple format must NOT be inflated by 100x
+        respond(
+            "/api/v1/servers/56/graphs/hour",
+            200,
+            """
+            {
+              "status": true,
+              "metrics": ["cpu", "mem", "netin", "netout"],
+              "timeframe": "hour",
+              "data": [
+                [1797328380000, {"cpu": 0.45, "mem": 268435456, "maxmem": 1073741824, "netin": 20480, "netout": 10240}],
+                [1797328440000, {"cpu": 0.62, "mem": 268435456, "maxmem": 1073741824, "netin": 30720, "netout": 15360}]
+              ]
+            }
+            """.trimIndent()
+        )
+        val idle = api.getServerGraphs("56", MetricTimeframe.HOUR_1)
+        assertEquals(0.45f, idle.cpu[0].value, 0.01f)
+        assertEquals(0.62f, idle.cpu[1].value, 0.01f)
+        assertEquals(25.0f, idle.memory[0].value, 0.01f)
+        assertEquals("KB/s", idle.netUnit)
+        assertEquals(20.0f, idle.netIn[0].value, 0.01f)
+        assertEquals(10.0f, idle.netOut[0].value, 0.01f)
+    }
+
+    @Test
     fun getDistrosPlansRegionIpChangesAndIpv6ParseOfficialSchemas() = runBlocking {
         respond("/api/v1/distros", 200, """[{"id":12,"description":"Ubuntu 24.04 LTS"},{"id":99,"description":"Windows Server 2025"}]""")
         respond("/api/v1/plans", 200, """[{"id":1,"cores":2,"price":10,"title":"RDP-40-2C-6M","memory":6,"storage":40}]""")

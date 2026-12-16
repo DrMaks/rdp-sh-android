@@ -81,6 +81,56 @@ private fun formatTooltipTimestamp(raw: Long, spanSeconds: Long): String? {
 }
 
 /**
+ * Largest-Triangle-Three-Buckets (LTTB) downsampling for dense time-series (e.g. 1440-point 24H/7D RRD data).
+ * Preserves exact first/last points, real sample timestamps, and visual spikes while keeping rendering smooth.
+ */
+private fun downsampleLttb(points: List<MetricPoint>, threshold: Int = 120): List<MetricPoint> {
+    if (threshold < 3 || points.size <= threshold) return points
+    val sampled = ArrayList<MetricPoint>(threshold)
+    sampled.add(points.first())
+
+    val bucketSize = (points.size - 2).toDouble() / (threshold - 2)
+    var a = 0
+
+    for (i in 0 until threshold - 2) {
+        val nextStart = ((i + 1) * bucketSize).toInt() + 1
+        val nextEnd = (((i + 2) * bucketSize).toInt() + 1).coerceAtMost(points.size)
+        var avgX = 0.0
+        var avgY = 0.0
+        val avgCount = (nextEnd - nextStart).coerceAtLeast(1)
+        for (j in nextStart until nextEnd) {
+            avgX += j.toDouble()
+            avgY += points[j].value.toDouble()
+        }
+        avgX /= avgCount
+        avgY /= avgCount
+
+        val rangeOffs = (i * bucketSize).toInt() + 1
+        val rangeTo = (((i + 1) * bucketSize).toInt() + 1).coerceAtMost(points.size - 1)
+        val pointAX = a.toDouble()
+        val pointAY = points[a].value.toDouble()
+
+        var maxArea = -1.0
+        var maxAreaIdx = rangeOffs
+        for (j in rangeOffs until rangeTo) {
+            val area = abs(
+                (pointAX - avgX) * (points[j].value.toDouble() - pointAY) -
+                    (pointAX - j.toDouble()) * (avgY - pointAY)
+            )
+            if (area > maxArea) {
+                maxArea = area
+                maxAreaIdx = j
+            }
+        }
+        sampled.add(points[maxAreaIdx])
+        a = maxAreaIdx
+    }
+
+    sampled.add(points.last())
+    return sampled
+}
+
+/**
  * Smooth cubic-bezier live performance area chart matching iOS dark-glass aesthetic:
  * dedicated right-aligned Y-axis label column, dashed grid, glowing blue stroke,
  * gradient area fill, X-axis timestamps, single-point rendering, and unified touch scrubbing
@@ -146,25 +196,29 @@ fun PerformanceAreaChart(
         }
         val avgVal = sum / points.size
         val peakVal = if (max.isFinite()) max else 0f
-        val scale = metricKind.maxScale ?: (peakVal * 1.25f).coerceAtLeast(4f)
+        val scale = metricKind.maxScale ?: (peakVal * 1.25f).coerceAtLeast(1f)
         Triple(avgVal, peakVal, scale)
     }
 
-    val spanSeconds = remember(points) {
-        val first = normalizeEpochSeconds(points.first().timestamp)
-        val last = normalizeEpochSeconds(points.last().timestamp)
+    val displayPoints = remember(points) {
+        downsampleLttb(points, threshold = 120)
+    }
+
+    val spanSeconds = remember(displayPoints) {
+        val first = normalizeEpochSeconds(displayPoints.first().timestamp)
+        val last = normalizeEpochSeconds(displayPoints.last().timestamp)
         if (first != null && last != null) abs(last - first) else 0L
     }
 
-    val xAxisLabels = remember(points, spanSeconds) {
-        val firstLbl = formatAxisTimestamp(points.first().timestamp, spanSeconds)
-        val lastLbl = formatAxisTimestamp(points.last().timestamp, spanSeconds)
+    val xAxisLabels = remember(displayPoints, spanSeconds) {
+        val firstLbl = formatAxisTimestamp(displayPoints.first().timestamp, spanSeconds)
+        val lastLbl = formatAxisTimestamp(displayPoints.last().timestamp, spanSeconds)
         if (firstLbl == null || lastLbl == null) {
             null
-        } else if (points.size >= 3) {
-            val midLbl = formatAxisTimestamp(points[points.size / 2].timestamp, spanSeconds) ?: ""
+        } else if (displayPoints.size >= 3) {
+            val midLbl = formatAxisTimestamp(displayPoints[displayPoints.size / 2].timestamp, spanSeconds) ?: ""
             listOf(firstLbl, midLbl, lastLbl)
-        } else if (points.size == 2) {
+        } else if (displayPoints.size == 2) {
             listOf(firstLbl, lastLbl)
         } else {
             listOf(firstLbl)
@@ -172,7 +226,7 @@ fun PerformanceAreaChart(
     }
 
     val yTicks = listOf(1.0f, 0.75f, 0.50f, 0.25f)
-    val activePoint = scrubbedIndex?.let { points.getOrNull(it) } ?: points.last()
+    val activePoint = scrubbedIndex?.let { displayPoints.getOrNull(it) } ?: points.last()
 
     val chartA11yDescription = remember(metricKind, unit, activePoint, avg, peak) {
         val cur = if (unit == "%") String.format(Locale.US, "%.1f percent", activePoint.value)
@@ -212,7 +266,7 @@ fun PerformanceAreaChart(
             )
             Spacer(modifier = Modifier.width(8.dp))
             val avgText = if (unit == "%") {
-                String.format(Locale.US, "Avg %.0f%% · Peak %.0f%%", avg, peak)
+                String.format(Locale.US, "Avg %.1f%% · Peak %.1f%%", avg, peak)
             } else {
                 String.format(Locale.US, "Avg %.1f · Peak %.1f %s", avg, peak, unit)
             }
@@ -232,7 +286,7 @@ fun PerformanceAreaChart(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(185.dp)
-                .pointerInput(points) {
+                .pointerInput(displayPoints) {
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -244,12 +298,12 @@ fun PerformanceAreaChart(
                             val rightPadPx = Y_AXIS_RESERVE_DP.toPx()
                             val plotW = (size.width - rightPadPx).coerceAtLeast(1f)
                             val clampedX = x.coerceIn(0f, plotW)
-                            return if (points.size <= 1) {
+                            return if (displayPoints.size <= 1) {
                                 0
                             } else {
-                                ((clampedX / plotW) * (points.size - 1))
+                                ((clampedX / plotW) * (displayPoints.size - 1))
                                     .roundToInt()
-                                    .coerceIn(0, points.lastIndex)
+                                    .coerceIn(0, displayPoints.lastIndex)
                             }
                         }
 
@@ -327,11 +381,11 @@ fun PerformanceAreaChart(
                     )
                 }
 
-                val coords = points.mapIndexed { idx, pt ->
-                    val x = if (points.size <= 1) {
+                val coords = displayPoints.mapIndexed { idx, pt ->
+                    val x = if (displayPoints.size <= 1) {
                         chartWidth / 2f
                     } else {
-                        (idx.toFloat() / (points.size - 1)) * chartWidth
+                        (idx.toFloat() / (displayPoints.size - 1)) * chartWidth
                     }
                     val norm = (pt.value / maxVal).coerceIn(0f, 1f) * reveal.value
                     val y = topPad + chartHeight * (1f - norm)
@@ -451,10 +505,10 @@ fun PerformanceAreaChart(
             ) {
                 yTicks.forEach { frac ->
                     val v = maxVal * frac
-                    val label = if (unit == "%") {
-                        String.format(Locale.US, "%.0f%%", v)
-                    } else {
-                        String.format(Locale.US, "%.1f", v)
+                    val label = when {
+                        unit == "%" -> String.format(Locale.US, "%.0f%%", v)
+                        maxVal >= 100f -> String.format(Locale.US, "%.0f", v)
+                        else -> String.format(Locale.US, "%.1f", v)
                     }
                     Box(
                         modifier = Modifier.weight(1f),
@@ -473,7 +527,7 @@ fun PerformanceAreaChart(
             }
 
             scrubbedIndex?.let { idx ->
-                val scrubOnLeft = points.size > 1 && idx < points.size / 2
+                val scrubOnLeft = displayPoints.size > 1 && idx < displayPoints.size / 2
                 val timePart = formatTooltipTimestamp(activePoint.timestamp, spanSeconds)
                 val valuePart = if (unit == "%") {
                     String.format(Locale.US, "%.1f%%", activePoint.value)
