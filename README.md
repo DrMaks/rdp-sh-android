@@ -2,7 +2,28 @@
 
 A native Android client for [RDP.sh](https://rdp.sh) built with **Kotlin** and **Jetpack Compose**, bringing visual and functional parity with the official RDP.sh iOS app (`id6758290128`) and the web dashboard.
 
-> **Note for the RDP.sh team:** This is an independent community-built native Android implementation targeting the public RDP.sh REST API v1 (`https://rdp.sh/api/v1`). It is structured cleanly with zero proprietary third-party SDKs and is ready to be adopted, forked, or integrated upstream if useful.
+> **Note for the RDP.sh team:** This is an independent community-built native Android implementation targeting the public RDP.sh REST API v1 (`https://rdp.sh/api/v1`). It is structured cleanly with zero proprietary third-party SDKs and is ready to be adopted, forked, or integrated upstream if useful. Prebuilt signed APKs are available on the [Releases page](https://github.com/DrMaks/rdp-sh-android/releases).
+
+---
+
+## Screenshots
+
+<p align="center">
+  <table>
+    <tr>
+      <td align="center"><b>Overview & Fleet</b></td>
+      <td align="center"><b>Power Controls & Live Charts</b></td>
+      <td align="center"><b>Settings & Billing</b></td>
+    </tr>
+    <tr>
+      <td align="center"><img src="docs/screenshots/01-overview.png" width="250" alt="Overview and server fleet screen" /></td>
+      <td align="center"><img src="docs/screenshots/02-server-performance.png" width="250" alt="Server power controls and live CPU performance chart" /></td>
+      <td align="center"><img src="docs/screenshots/03-settings-billing.png" width="250" alt="Settings, billing balance, and preferences" /></td>
+    </tr>
+  </table>
+</p>
+
+*Captured in built-in Interactive Demo Mode — no personal or production data shown.*
 
 ---
 
@@ -105,7 +126,7 @@ app/src/test/java/sh/rdp/android/
 ### Build & Run Tests
 
 ```bash
-# Run all JVM unit tests (17 tests)
+# Run all JVM unit tests (21 tests)
 ./gradlew testDebugUnitTest
 
 # Run Android Lint checks
