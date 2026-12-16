@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!--
+      Bounding box of artwork in local coordinates:
+        X: [9.75 .. 97.25] -> center 53.50, width 87.50
+        Y: [5.75 .. 90.00] -> center 47.875, height 84.25
+      At scale 0.62 inside 108x108 adaptive viewport (safe zone 66dp):
+        translateX = 54 - 53.50 * 0.62 = 20.83
+        translateY = 54 - 47.875 * 0.62 = 24.32
+      Resulting visual bounds: X [26.87..81.13], Y [27.88..80.12] -> centered at (54, 54).
+    -->
+    <group
+        android:scaleX="0.62"
+        android:scaleY="0.62"
+        android:translateX="20.83"
+        android:translateY="24.32">
+        <!-- Bold white cloud arc matching official RDP.sh iOS AppIcon -->
+        <path
+            android:pathData="M29,76 C19,73 14,64 15,54 C16,45 21,39 28,36 C26,22 36,11 50,11 C61,11 71,18 74,28 C84,30 92,39 92,50 C92,61 86,70 77,74"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="10.5"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="round" />
+        <!-- Three vertical server/rain bars underneath -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M31,59 H42 V83 H31 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M48.5,66 H59.5 V90 H48.5 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M66,59 H77 V83 H66 Z" />
+    </group>
+</vector>

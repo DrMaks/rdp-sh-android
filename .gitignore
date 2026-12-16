@@ -1,0 +1,29 @@
+# Gradle & Kotlin caches
+.gradle/
+.kotlin/
+/build/
+app/build/
+
+# Local config & signing secrets
+/local.properties
+*.keystore
+*.jks
+*.p12
+*.pem
+
+# Compiled binaries
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE & OS files
+*.iml
+/.idea/
+/captures/
+.externalNativeBuild/
+.cxx/
+.navigation/
+*.hprof
+.DS_Store
+Thumbs.db
