@@ -511,4 +511,63 @@ class RdpApiClientTest {
         assertNull("Non-HTTPS download_url must be rejected", backups.backups[0].downloadUrl)
         assertEquals("https://cdn.rdp.sh/export.vmdk", backups.backups[1].downloadUrl)
     }
+
+    @Test
+    fun getTicketParsesOfficialCommentsCommentStaffAndUserSchema() = runBlocking {
+        respond(
+            "/api/v1/tickets/77",
+            200,
+            """
+            {
+              "id": 77,
+              "title": "Native Android App for RDP.sh",
+              "message": "Built an open-source Android client.",
+              "status": "open",
+              "priority": "normal",
+              "server_id": 123,
+              "created_at": "2026-12-16T10:00:00.000000Z",
+              "updated_at": "2026-12-16T11:30:00.000000Z",
+              "comments": [
+                {
+                  "id": 10,
+                  "comment": "Thanks for sharing! Our team will review it.",
+                  "user": { "id": 1, "name": "RDP.sh Support" },
+                  "staff": true,
+                  "created_at": "2026-12-16T11:00:00.000000Z"
+                },
+                {
+                  "id": 11,
+                  "comment": "Awesome, let me know if you need anything!",
+                  "user": { "id": 55, "name": "Maks" },
+                  "staff": false,
+                  "created_at": "2026-12-16T11:30:00.000000Z"
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val api = RdpApiClient(apiKeyProvider = { "test-api-key-123456" }, baseUrl = baseUrl)
+        val ticket = api.getTicket("77")
+
+        assertEquals("77", ticket.id)
+        assertEquals(3, ticket.messages.size)
+
+        // Opening message
+        assertTrue(ticket.messages[0].isOpening)
+        assertFalse(ticket.messages[0].isSupport)
+        assertEquals("Built an open-source Android client.", ticket.messages[0].body)
+
+        // Staff reply from `comments[].comment`, `comments[].staff`, `comments[].user.name`
+        assertFalse(ticket.messages[1].isOpening)
+        assertTrue(ticket.messages[1].isSupport)
+        assertEquals("RDP.sh Support", ticket.messages[1].author)
+        assertEquals("Thanks for sharing! Our team will review it.", ticket.messages[1].body)
+
+        // Follow-up user reply
+        assertFalse(ticket.messages[2].isOpening)
+        assertFalse(ticket.messages[2].isSupport)
+        assertEquals("Maks", ticket.messages[2].author)
+        assertEquals("Awesome, let me know if you need anything!", ticket.messages[2].body)
+    }
 }

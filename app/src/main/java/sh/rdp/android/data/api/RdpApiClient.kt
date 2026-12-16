@@ -950,7 +950,7 @@ class RdpApiClient(
     suspend fun getTicket(ticketId: String): Ticket {
         val root = execute("GET", listOf("tickets", ticketId))
         val obj = root.extractObject("ticket", "data")
-            ?: root.asObjOrNull()?.takeIf { it.hasAnyKey("id", "title", "subject", "messages", "replies") }
+            ?: root.asObjOrNull()?.takeIf { it.hasAnyKey("id", "title", "subject", "comments", "messages", "replies") }
             ?: throw RdpApiException(500, "Unexpected ticket payload")
         return obj.toTicket() ?: throw RdpApiException(500, "Unexpected ticket payload")
     }
@@ -1201,15 +1201,26 @@ class RdpApiClient(
     private fun JsonObject.toTicket(): Ticket? {
         val id = str("id")?.takeIf { it.isNotBlank() } ?: return null
         val parsedReplies = mutableListOf<TicketMessage>()
-        val listEl = this["messages"] ?: this["replies"] ?: this["comments"]
+        val listEl = this["comments"] ?: this["messages"] ?: this["replies"]
         if (listEl is JsonArray) {
             listEl.forEachIndexed { idx, el ->
                 val obj = el.asObjOrNull() ?: return@forEachIndexed
-                val isStaff = obj.bool("is_staff") ?: obj.bool("is_support") ?: obj.bool("is_admin")
+                val isStaff = obj.bool("staff")
+                    ?: obj.bool("is_staff")
+                    ?: obj.bool("is_support")
+                    ?: obj.bool("is_admin")
                     ?: (obj.str("sender_type")?.lowercase(Locale.US) in setOf("staff", "support", "admin"))
-                val author = obj.str("author") ?: obj.str("user_name") ?: obj.str("sender")
+                val userObj = obj["user"]?.asObjOrNull()
+                val author = userObj?.str("name")?.takeIf { it.isNotBlank() }
+                    ?: obj.str("author")
+                    ?: obj.str("user_name")
+                    ?: obj.str("sender")
                     ?: if (isStaff) "Support" else "You"
-                val text = obj.str("message") ?: obj.str("body") ?: obj.str("content").orEmpty()
+                val text = obj.str("comment")
+                    ?: obj.str("message")
+                    ?: obj.str("body")
+                    ?: obj.str("content")
+                    ?: ""
                 if (text.isNotBlank()) {
                     parsedReplies.add(
                         TicketMessage(
