@@ -25,8 +25,8 @@ A native Android client for [RDP.sh](https://rdp.sh) built with **Kotlin** and *
 - **Live Performance Chart** — Custom Compose Canvas cubic-bezier area chart (`1H`, `24H`, `7D`, `30D`) for `CPU`, `Memory`, `Net In`, and `Net Out` with unified touch scrubbing, X-axis timestamps, Y-axis scaling (`B/s`, `KB/s`, `MB/s`), and error retry.
 - **Configuration (Web Dashboard Parity)**:
   - **Operating System** → `Reinstall...` (`GET /distros`, `POST /servers/{id}/reinstall` with two-step wipe confirmation).
-  - **Plan** → `Upgrade...` (`GET /servers/{id}/upgrade-options`, `POST /servers/{id}/upgrade`).
-  - **Location** → `Move...` (`GET /servers/{id}/region-change-options`, `POST /servers/{id}/region-changes` supporting both **Keep Data** transfer and **Fresh Install** with OS selection).
+  - **Plan** → `Upgrade...` (`GET /servers/{id}/upgrades`, `POST /servers/{id}/upgrades`, plus `GET /plans` enrichment).
+  - **Location** → `Move...` (`GET /servers/{id}/region-changes`, `POST /servers/{id}/region-changes` supporting both **Keep Data** transfer and **Fresh Install** with OS selection).
   - **Software** → `Open` (validated `https://` deep-link to installed app / web panel).
 - **Network & Access** — IPv4 copy + `Change IP...` (`/24` subnet picker via `GET/POST /servers/{id}/ip-changes`), `IPv6` enablement (`POST /servers/{id}/ipv6`), compact Reverse DNS editor (`PUT /rdns`), hostname rename (`PUT /hostname`), SSH/RDP quick-launch, masked root/admin password with sensitive clipboard copy, password reset, and subscription renewal.
 

@@ -113,26 +113,38 @@ class RdpApiClientTest {
     }
 
     @Test
-    fun getUpgradeOptionsUsesPrimaryUpgradeOptionsEndpointAndParsesPrices() = runBlocking {
+    fun getUpgradeOptionsUsesOfficialUpgradesEndpointAndParsesNestedUpgradePriceAndGbRam() = runBlocking {
         respond(
-            "/api/v1/servers/42/upgrade-options",
+            "/api/v1/servers/42/upgrades",
             200,
             """
             {
-              "data": {
-                "can_upgrade": true,
-                "current_plan_name": "Linux-10",
-                "plans": [
-                  {
-                    "id": 18,
-                    "name": "Linux-40",
-                    "vcpu": 4,
-                    "ram_mb": 8192,
-                    "disk_gb": 80,
-                    "monthly_price": "18.90",
-                    "upgrade_cost": "100"
+              "status": true,
+              "available": true,
+              "plans": [
+                {
+                  "id": 22,
+                  "title": "Linux-40-6C-10M",
+                  "cores": 6,
+                  "memory": 10,
+                  "storage": 40,
+                  "price": 20,
+                  "upgrade_price": {
+                    "amount": 11.9,
+                    "net": 10,
+                    "vat_rate": 19,
+                    "currency": "EUR"
                   }
-                ]
+                }
+              ],
+              "unavailable_reason": null,
+              "current_plan": {
+                "id": 1,
+                "cores": 2,
+                "price": 10,
+                "title": "RDP-40-2C-6M",
+                "memory": 6,
+                "storage": 40
               }
             }
             """.trimIndent()
@@ -142,20 +154,27 @@ class RdpApiClientTest {
         val opts = api.getUpgradeOptions("42")
 
         assertTrue(opts.canUpgrade)
-        assertEquals("Linux-10", opts.currentPlanName)
+        assertEquals("RDP-40-2C-6M", opts.currentPlanName)
         assertEquals(1, opts.plans.size)
-        assertEquals("18.90", opts.plans[0].monthlyPriceEur)
-        assertEquals("100.00", opts.plans[0].upgradeCostEur)
-        assertEquals(listOf("GET /api/v1/servers/42/upgrade-options"), recordedRequests.toList())
+        assertEquals("Linux-40-6C-10M", opts.plans[0].name)
+        assertEquals(6, opts.plans[0].vcpu)
+        assertEquals(10240, opts.plans[0].ramMb)
+        assertEquals(40, opts.plans[0].diskGb)
+        assertEquals("20.00", opts.plans[0].monthlyPriceEur)
+        assertEquals("11.90", opts.plans[0].upgradeCostEur)
+        assertEquals(listOf("GET /api/v1/servers/42/upgrades"), recordedRequests.toList())
     }
 
     @Test
-    fun getServerGraphsScalesSeriesConsistentlyAndUsesBytesPerSecForLowTraffic() = runBlocking {
+    fun getServerGraphsUsesOfficialPathTimeframeAndScalesSeries() = runBlocking {
         respond(
-            "/api/v1/servers/42/graphs",
+            "/api/v1/servers/42/graphs/hour",
             200,
             """
             {
+              "status": true,
+              "metrics": ["cpu", "mem", "netin", "netout"],
+              "timeframe": "hour",
               "data": [
                 {"time": "2026-11-20T10:00:00Z", "cpu": 0.25, "mem": 512, "maxmem": 1024, "netin": 400, "netout": 200},
                 {"time": "2026-11-20T10:05:00Z", "cpu": 1.0, "mem": 768, "maxmem": 1024, "netin": 800, "netout": 300}
@@ -181,8 +200,73 @@ class RdpApiClientTest {
         assertEquals(400f, graphs.netIn[0].value, 0.01f)
         assertEquals(800f, graphs.netIn[1].value, 0.01f)
 
-        // Should stop after the first valid 200 response (no extra fallback requests)
-        assertEquals(1, recordedRequests.size)
+        // Official path endpoint hit on first try with no extra requests
+        assertEquals(listOf("GET /api/v1/servers/42/graphs/hour"), recordedRequests.toList())
+    }
+
+    @Test
+    fun getDistrosPlansRegionIpChangesAndIpv6ParseOfficialSchemas() = runBlocking {
+        respond("/api/v1/distros", 200, """[{"id":12,"description":"Ubuntu 24.04 LTS"},{"id":99,"description":"Windows Server 2025"}]""")
+        respond("/api/v1/plans", 200, """[{"id":1,"cores":2,"price":10,"title":"RDP-40-2C-6M","memory":6,"storage":40}]""")
+        respond(
+            "/api/v1/servers/42/region-changes",
+            200,
+            """
+            {
+              "status": true,
+              "available": true,
+              "price": {"amount": 2.5, "net": 2.1, "vat_rate": 19, "currency": "EUR", "free": false},
+              "current_region": {"id": 1, "region": "nl-ams", "location": "Amsterdam, Netherlands"},
+              "regions": [
+                {"id": 1, "region": "nl-ams", "location": "Amsterdam, Netherlands", "in_stock": true, "ipv6": true},
+                {"id": 2, "region": "de-fra", "location": "Frankfurt, Germany", "in_stock": true, "ipv6": true}
+              ]
+            }
+            """.trimIndent()
+        )
+        respond(
+            "/api/v1/servers/42/ip-changes",
+            200,
+            """
+            {
+              "status": true,
+              "available": true,
+              "price": {"amount": 2.5, "currency": "EUR"},
+              "current_ip": "185.242.76.14",
+              "subnets": [{"subnet": "185.242.77.0/24", "free": 14, "current": false}]
+            }
+            """.trimIndent()
+        )
+        respond(
+            "/api/v1/servers/42/ipv6",
+            200,
+            """{"status": true, "enabled": true, "ipv6": {"address": "2a0b:4140:2::42", "prefix": 64}}"""
+        )
+
+        val api = RdpApiClient(apiKeyProvider = { "test-api-key-123456" }, baseUrl = baseUrl)
+
+        val distros = api.getDistros()
+        assertEquals(2, distros.size)
+        assertEquals("Ubuntu 24.04 LTS", distros[0].name)
+        assertTrue(distros[1].isWindows)
+
+        val plans = api.getPlans()
+        assertEquals(1, plans.size)
+        assertEquals("RDP-40-2C-6M", plans[0].name)
+        assertEquals(6144, plans[0].ramMb)
+        assertEquals("10.00", plans[0].monthlyPriceEur)
+
+        val regions = api.getRegionChangeOptions("42")
+        assertEquals("2.50", regions.priceEur)
+        assertEquals(2, regions.regions.size)
+        assertTrue(regions.regions[0].isCurrent)
+        assertEquals("Frankfurt, Germany", regions.regions[1].name)
+
+        val ips = api.getIpChangeOptions("42")
+        assertEquals("2.50", ips.priceEur)
+        assertEquals(14, ips.subnets[0].availableIps)
+
+        assertEquals("2a0b:4140:2::42", api.getIpv6("42"))
     }
 
     @Test

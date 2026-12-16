@@ -292,22 +292,20 @@ class RdpApiClient(
     }
 
     /**
-     * Fetches server graphs, trying documented timeframe query formats only when a
-     * parameter/endpoint returns 400/404/405/422. Returns immediately on valid 200 OK
-     * responses (including empty series for newly created servers) and never swallows
-     * auth/rate-limit/cancellation errors.
+     * Fetches server graphs from the official path `GET /servers/{server}/graphs/{timeframe}`
+     * (`hour`, `day`, `week`, `month`), falling back to legacy query formats only on 404/405.
      */
     suspend fun getServerGraphs(serverId: String, timeframe: MetricTimeframe): ServerGraphs {
-        val queryCandidates = listOf(
-            mapOf("timeframe" to timeframe.apiValue),
-            mapOf("timeframe" to timeframe.altApiValue),
-            mapOf("period" to timeframe.apiValue),
-            emptyMap()
+        val pathAttempts: List<Pair<List<String>, Map<String, String>>> = listOf(
+            listOf("servers", serverId, "graphs", timeframe.apiValue) to emptyMap(),
+            listOf("servers", serverId, "graphs") to mapOf("timeframe" to timeframe.apiValue),
+            listOf("servers", serverId, "graphs") to mapOf("timeframe" to timeframe.altApiValue),
+            listOf("servers", serverId, "graphs") to emptyMap()
         )
         var lastError: RdpApiException? = null
-        for (params in queryCandidates) {
+        for ((segments, params) in pathAttempts) {
             try {
-                val root = execute("GET", listOf("servers", serverId, "graphs"), queryParams = params)
+                val root = execute("GET", segments, queryParams = params)
                 return parseServerGraphs(root, timeframe)
             } catch (ce: CancellationException) {
                 throw ce
@@ -349,7 +347,33 @@ class RdpApiClient(
         return true
     }
 
-    // ---- DISTROS & REINSTALL ----
+    // ---- PLANS, DISTROS & REINSTALL ----
+
+    suspend fun getPlans(): List<UpgradePlanOption> {
+        val root = execute("GET", listOf("plans"))
+        val arr = root.extractArray("plans", "data")
+        return arr.mapNotNull { el ->
+            val p = el.asObjOrNull() ?: return@mapNotNull null
+            val id = p.intVal("id") ?: p.intVal("plan_id") ?: return@mapNotNull null
+            val name = p.str("title") ?: p.str("name") ?: p.str("slug") ?: "Plan #$id"
+            val monthlyEur = parseMoneyField(
+                p,
+                centsKeys = listOf("monthly_price_cents", "price_cents"),
+                eurKeys = listOf("price", "monthly_price", "price_monthly")
+            )
+            val ramMb = p.intVal("ram_mb")
+                ?: p.intVal("memory")?.let { if (it in 1..256) it * 1024 else it }
+                ?: p.intVal("ram")?.let { if (it in 1..256) it * 1024 else it }
+            UpgradePlanOption(
+                id = id,
+                name = name,
+                vcpu = p.intVal("cores") ?: p.intVal("vcpu") ?: p.intVal("cpu"),
+                ramMb = ramMb,
+                diskGb = p.intVal("storage") ?: p.intVal("disk_gb") ?: p.intVal("disk"),
+                monthlyPriceEur = monthlyEur
+            )
+        }
+    }
 
     suspend fun getDistros(): List<DistroOption> {
         val root = execute("GET", listOf("distros"))
@@ -357,7 +381,7 @@ class RdpApiClient(
         return arr.mapNotNull { el ->
             val obj = el.asObjOrNull() ?: return@mapNotNull null
             val id = obj.intVal("id") ?: return@mapNotNull null
-            val name = obj.str("name") ?: obj.str("label") ?: obj.str("title") ?: "OS #$id"
+            val name = obj.str("description") ?: obj.str("name") ?: obj.str("label") ?: obj.str("title") ?: "OS #$id"
             val family = obj.str("family") ?: obj.str("type") ?: obj.str("os_type").orEmpty()
             val isWin = family.contains("win", ignoreCase = true) || name.contains("windows", ignoreCase = true)
             DistroOption(id = id, name = name, family = family, isWindows = isWin)
@@ -375,38 +399,51 @@ class RdpApiClient(
 
     suspend fun getUpgradeOptions(serverId: String): UpgradeOptions {
         val root = withNotFoundFallback(
-            primary = { execute("GET", listOf("servers", serverId, "upgrade-options")) },
-            fallback = { execute("GET", listOf("servers", serverId, "upgrade")) }
+            primary = { execute("GET", listOf("servers", serverId, "upgrades")) },
+            fallback = {
+                withNotFoundFallback(
+                    primary = { execute("GET", listOf("servers", serverId, "upgrade-options")) },
+                    fallback = { execute("GET", listOf("servers", serverId, "upgrade")) }
+                )
+            }
         )
         val obj = root.extractObject("data", fallbackToRoot = true) ?: JsonObject(emptyMap())
-        val canUpgrade = obj.bool("can_upgrade") ?: obj.bool("eligible") ?: obj.bool("available") ?: true
-        val reason = obj.str("reason") ?: obj.str("unavailable_reason")
-        val currentPlan = obj["current_plan"]?.asObjOrNull()?.str("name") ?: obj.str("current_plan_name")
+        val canUpgrade = obj.bool("available") ?: obj.bool("can_upgrade") ?: obj.bool("eligible") ?: true
+        val reason = obj.str("unavailable_reason") ?: obj.str("reason")
+        val currentPlanObj = obj["current_plan"]?.asObjOrNull()
+        val currentPlan = currentPlanObj?.str("title") ?: currentPlanObj?.str("name") ?: obj.str("current_plan_name")
 
         val arr = obj.extractArray("plans", "upgrades", "options", "available_plans", "data")
         val plans = arr.mapNotNull { el ->
             val p = el.asObjOrNull() ?: return@mapNotNull null
             val id = p.intVal("id") ?: p.intVal("plan_id") ?: return@mapNotNull null
-            val name = p.str("name") ?: p.str("title") ?: p.str("slug") ?: "Plan #$id"
+            val name = p.str("title") ?: p.str("name") ?: p.str("slug") ?: "Plan #$id"
             val monthlyEur = parseMoneyField(
                 p,
                 centsKeys = listOf("monthly_price_cents", "price_cents"),
-                eurKeys = listOf("monthly_price", "price_monthly", "price")
+                eurKeys = listOf("price", "monthly_price", "price_monthly")
             )
-            val upgradeCostEur = parseMoneyField(
+            val nestedUpgradePrice = p["upgrade_price"]?.asObjOrNull()?.let { up ->
+                parseMoneyField(
+                    up,
+                    centsKeys = listOf("amount_cents"),
+                    eurKeys = listOf("amount", "net")
+                )
+            }
+            val upgradeCostEur = nestedUpgradePrice ?: parseMoneyField(
                 p,
                 centsKeys = listOf("upgrade_cost_cents", "cost_cents", "prorated_price_cents"),
                 eurKeys = listOf("upgrade_cost", "cost", "prorated_price", "amount_due")
             )
             val ramMb = p.intVal("ram_mb")
-                ?: p.intVal("memory")
+                ?: p.intVal("memory")?.let { if (it in 1..256) it * 1024 else it }
                 ?: p.intVal("ram")?.let { if (it in 1..256) it * 1024 else it }
             UpgradePlanOption(
                 id = id,
                 name = name,
-                vcpu = p.intVal("vcpu") ?: p.intVal("cores") ?: p.intVal("cpu"),
+                vcpu = p.intVal("cores") ?: p.intVal("vcpu") ?: p.intVal("cpu"),
                 ramMb = ramMb,
-                diskGb = p.intVal("disk_gb") ?: p.intVal("disk") ?: p.intVal("storage"),
+                diskGb = p.intVal("storage") ?: p.intVal("disk_gb") ?: p.intVal("disk"),
                 monthlyPriceEur = monthlyEur,
                 upgradeCostEur = upgradeCostEur,
                 isCurrent = p.bool("is_current") ?: false
@@ -422,7 +459,10 @@ class RdpApiClient(
 
     suspend fun upgradeServer(serverId: String, planId: Int): Boolean {
         val payload = buildJsonObject { put("plan_id", planId) }
-        val root = execute("POST", listOf("servers", serverId, "upgrade"), body = payload)
+        val root = withNotFoundFallback(
+            primary = { execute("POST", listOf("servers", serverId, "upgrades"), body = payload) },
+            fallback = { execute("POST", listOf("servers", serverId, "upgrade"), body = payload) }
+        )
         checkStatusFlag(root, "Server upgrade failed.")
         return true
     }
@@ -431,25 +471,32 @@ class RdpApiClient(
 
     suspend fun getRegionChangeOptions(serverId: String): RegionChangeOptions {
         val root = withNotFoundFallback(
-            primary = { execute("GET", listOf("servers", serverId, "region-change-options")) },
-            fallback = { execute("GET", listOf("servers", serverId, "region-changes")) }
+            primary = { execute("GET", listOf("servers", serverId, "region-changes")) },
+            fallback = { execute("GET", listOf("servers", serverId, "region-change-options")) }
         )
         val obj = root.extractObject("data", fallbackToRoot = true) ?: JsonObject(emptyMap())
-        val canChange = obj.bool("can_change") ?: obj.bool("eligible") ?: obj.bool("available") ?: true
-        val reason = obj.str("reason") ?: obj.str("unavailable_reason")
-        val basePriceEur = parseMoneyField(
+        val canChange = obj.bool("available") ?: obj.bool("can_change") ?: obj.bool("eligible") ?: true
+        val reason = obj.str("unavailable_reason") ?: obj.str("reason")
+        val nestedPriceEur = obj["price"]?.asObjOrNull()?.let { pObj ->
+            if (pObj.bool("free") == true) "0.00"
+            else parseMoneyField(pObj, centsKeys = listOf("amount_cents"), eurKeys = listOf("amount", "net"))
+        }
+        val basePriceEur = nestedPriceEur ?: parseMoneyField(
             obj,
             centsKeys = listOf("price_cents", "fee_cents"),
             eurKeys = listOf("price", "fee")
         )
-        val activeObj = obj["active"]?.asObjOrNull() ?: obj["region_change"]?.asObjOrNull()
+        val currentRegionId = obj["current_region"]?.asObjOrNull()?.intVal("id")
+        val activeObj = obj["latest_region_change"]?.asObjOrNull()
+            ?: obj["active"]?.asObjOrNull()
+            ?: obj["region_change"]?.asObjOrNull()
 
         val arr = obj.extractArray("regions", "locations", "options", "available_regions", "data")
         val regions = arr.mapNotNull { el ->
             val r = el.asObjOrNull() ?: return@mapNotNull null
             val id = r.intVal("id") ?: r.intVal("region_id") ?: return@mapNotNull null
-            val name = r.str("name") ?: r.str("city") ?: r.str("location") ?: r.str("code") ?: "Region #$id"
-            val code = r.str("code") ?: r.str("slug") ?: r.str("country_code").orEmpty()
+            val name = r.str("location") ?: r.str("name") ?: r.str("city") ?: r.str("region") ?: r.str("code") ?: "Region #$id"
+            val code = r.str("region") ?: r.str("code") ?: r.str("slug") ?: r.str("country_code").orEmpty()
             val country = r.str("country").orEmpty()
             val regionPriceEur = parseMoneyField(
                 r,
@@ -464,7 +511,7 @@ class RdpApiClient(
                 inStock = r.bool("in_stock") ?: r.bool("available") ?: true,
                 ipv6Supported = r.bool("ipv6") ?: r.bool("ipv6_supported") ?: true,
                 priceEur = regionPriceEur,
-                isCurrent = r.bool("is_current") ?: r.bool("current") ?: false
+                isCurrent = r.bool("is_current") ?: r.bool("current") ?: (currentRegionId != null && id == currentRegionId)
             )
         }
         return RegionChangeOptions(
@@ -503,15 +550,20 @@ class RdpApiClient(
             fallback = { execute("GET", listOf("servers", serverId, "ip-change-options")) }
         )
         val obj = root.extractObject("data", fallbackToRoot = true) ?: JsonObject(emptyMap())
-        val canChange = obj.bool("can_change") ?: obj.bool("eligible") ?: obj.bool("available") ?: true
-        val reason = obj.str("reason") ?: obj.str("unavailable_reason")
-        val priceEur = parseMoneyField(
+        val canChange = obj.bool("available") ?: obj.bool("can_change") ?: obj.bool("eligible") ?: true
+        val reason = obj.str("unavailable_reason") ?: obj.str("reason")
+        val nestedPriceEur = obj["price"]?.asObjOrNull()?.let { pObj ->
+            parseMoneyField(pObj, centsKeys = listOf("amount_cents"), eurKeys = listOf("amount", "net"))
+        }
+        val priceEur = nestedPriceEur ?: parseMoneyField(
             obj,
             centsKeys = listOf("price_cents", "fee_cents"),
             eurKeys = listOf("price", "fee")
         )
         val currentIp = obj.str("current_ip") ?: obj.str("ip_address").orEmpty()
-        val activeObj = obj["active"]?.asObjOrNull() ?: obj["ip_change"]?.asObjOrNull()
+        val activeObj = obj["latest_ip_change"]?.asObjOrNull()
+            ?: obj["active"]?.asObjOrNull()
+            ?: obj["ip_change"]?.asObjOrNull()
 
         val arr = obj.extractArray("subnets", "available_subnets", "options", "data")
         val subnets = arr.mapNotNull { el ->
@@ -521,8 +573,8 @@ class RdpApiClient(
                     val cidr = el.str("subnet") ?: el.str("cidr") ?: el.str("network") ?: return@mapNotNull null
                     SubnetOption(
                         subnet = cidr,
-                        availableIps = el.intVal("available") ?: el.intVal("free_ips") ?: el.intVal("available_ips"),
-                        isCurrent = el.bool("is_current") ?: el.bool("current") ?: false
+                        availableIps = el.intVal("free") ?: el.intVal("available") ?: el.intVal("free_ips") ?: el.intVal("available_ips"),
+                        isCurrent = el.bool("current") ?: el.bool("is_current") ?: false
                     )
                 }
                 else -> null
@@ -547,11 +599,19 @@ class RdpApiClient(
         return true
     }
 
+    suspend fun getIpv6(serverId: String): String? {
+        val root = execute("GET", listOf("servers", serverId, "ipv6"))
+        val obj = root.extractObject("data", fallbackToRoot = true) ?: return null
+        val ipv6Obj = obj["ipv6"]?.asObjOrNull()
+        return ipv6Obj?.str("address") ?: obj.str("ipv6") ?: obj.str("address") ?: obj.str("ipv6_address")
+    }
+
     suspend fun enableIpv6(serverId: String): String? {
         val root = execute("POST", listOf("servers", serverId, "ipv6"))
         checkStatusFlag(root, "Failed to enable IPv6.")
         val obj = root.extractObject("data", fallbackToRoot = true)
-        return obj?.str("ipv6") ?: obj?.str("address") ?: obj?.str("ipv6_address")
+        val ipv6Obj = obj?.get("ipv6")?.asObjOrNull()
+        return ipv6Obj?.str("address") ?: obj?.str("ipv6") ?: obj?.str("address") ?: obj?.str("ipv6_address")
     }
 
     // ---- FIREWALL ----
@@ -647,7 +707,13 @@ class RdpApiClient(
         val maxPaid = (slotsObj?.intVal("paid_total") ?: slotsObj?.intVal("max_paid") ?: 5).coerceAtLeast(0)
         val hour = schedObj?.intVal("hour") ?: obj.intVal("schedule_hour") ?: 3
         val retention = schedObj?.intVal("retention") ?: obj.intVal("retention") ?: totalSlots.coerceAtLeast(1)
-        val slotPriceEur = slotsObj?.let {
+        val slotPriceEur = obj["paid_slots_price"]?.asObjOrNull()?.let { p ->
+            parseMoneyField(
+                p,
+                centsKeys = listOf("monthly_amount_cents"),
+                eurKeys = listOf("monthly_amount", "monthly_net", "prorated_amount")
+            )
+        } ?: slotsObj?.let {
             parseMoneyField(
                 it,
                 centsKeys = listOf("price_cents", "monthly_price_cents"),
@@ -714,10 +780,20 @@ class RdpApiClient(
         return true
     }
 
-    suspend fun updateBackupSchedule(serverId: String, hourUtc: Int, retention: Int): Boolean {
+    suspend fun updateBackupSchedule(
+        serverId: String,
+        hourUtc: Int,
+        retention: Int,
+        frequency: String = "daily",
+        weekday: Int? = null
+    ): Boolean {
         val payload = buildJsonObject {
+            put("frequency", frequency)
             put("hour", hourUtc.coerceIn(0, 23))
             put("retention", retention.coerceAtLeast(1))
+            if (frequency == "weekly") {
+                put("weekday", (weekday ?: 0).coerceIn(0, 6))
+            }
         }
         val root = execute("PUT", listOf("servers", serverId, "backups", "schedule"), body = payload)
         checkStatusFlag(root, "Failed to update backup schedule.")

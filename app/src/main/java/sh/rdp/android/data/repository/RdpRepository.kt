@@ -1,6 +1,8 @@
 package sh.rdp.android.data.repository
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import sh.rdp.android.data.api.RdpApiClient
 import sh.rdp.android.data.model.BackupOverview
 import sh.rdp.android.data.model.DistroOption
@@ -17,6 +19,7 @@ import sh.rdp.android.data.model.Server
 import sh.rdp.android.data.model.ServerGraphs
 import sh.rdp.android.data.model.Ticket
 import sh.rdp.android.data.model.UpgradeOptions
+import sh.rdp.android.data.model.UpgradePlanOption
 import sh.rdp.android.data.storage.SecurePrefs
 
 class RdpRepository(
@@ -24,6 +27,9 @@ class RdpRepository(
     private val api: RdpApiClient = RdpApiClient(apiKeyProvider = { prefs.apiKey }),
     private val demo: DemoDataProvider = DemoDataProvider()
 ) {
+    @Volatile
+    private var cachedPlans: Map<Int, UpgradePlanOption> = emptyMap()
+
     val isDemo: Boolean
         get() = prefs.isDemoMode
 
@@ -31,10 +37,12 @@ class RdpRepository(
         val trimmed = key.trim()
         api.verifyApiKey(trimmed)
         prefs.saveApiKey(trimmed)
+        cachedPlans = emptyMap()
         demo.reset()
     }
 
     fun enableDemoMode() {
+        cachedPlans = emptyMap()
         demo.reset()
         prefs.isDemoMode = true
     }
@@ -44,13 +52,39 @@ class RdpRepository(
     }
 
     fun signOut() {
+        cachedPlans = emptyMap()
         prefs.clearAuth()
         demo.reset()
     }
 
+    private suspend fun getPlansMap(): Map<Int, UpgradePlanOption> {
+        val existing = cachedPlans
+        if (existing.isNotEmpty()) return existing
+        val fetched = try {
+            api.getPlans().associateBy { it.id }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+        if (fetched.isNotEmpty()) cachedPlans = fetched
+        return fetched
+    }
+
+    private fun enrichWithPlan(server: Server, plans: Map<Int, UpgradePlanOption>): Server {
+        val plan = server.planId?.let { plans[it] } ?: return server
+        return server.copy(
+            planName = server.planName.ifBlank { plan.name },
+            vcpu = server.vcpu ?: plan.vcpu,
+            ramMb = server.ramMb ?: plan.ramMb,
+            diskGb = server.diskGb ?: plan.diskGb,
+            monthlyPriceEur = server.monthlyPriceEur ?: plan.monthlyPriceEur
+        )
+    }
+
     private suspend fun tryRefreshServer(id: String): Server? {
         return try {
-            api.getServer(id)
+            getServer(id)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -58,11 +92,41 @@ class RdpRepository(
         }
     }
 
-    suspend fun getServers(): List<Server> =
-        if (isDemo) demo.getServers() else api.getServers()
+    suspend fun getServers(): List<Server> {
+        if (isDemo) return demo.getServers()
+        return coroutineScope {
+            val serversDef = async { api.getServers() }
+            val plansDef = async { getPlansMap() }
+            val servers = serversDef.await()
+            val plans = plansDef.await()
+            servers.map { enrichWithPlan(it, plans) }
+        }
+    }
 
-    suspend fun getServer(id: String): Server =
-        if (isDemo) demo.getServer(id) else api.getServer(id)
+    suspend fun getServer(id: String): Server {
+        if (isDemo) return demo.getServer(id)
+        return coroutineScope {
+            val serverDef = async { api.getServer(id) }
+            val plansDef = async { getPlansMap() }
+            val ipv6Def = async {
+                try {
+                    api.getIpv6(id)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val rawServer = serverDef.await()
+            val enriched = enrichWithPlan(rawServer, plansDef.await())
+            val ipv6 = ipv6Def.await()
+            if (enriched.ipv6Address.isNullOrBlank() && !ipv6.isNullOrBlank()) {
+                enriched.copy(ipv6Address = ipv6)
+            } else {
+                enriched
+            }
+        }
+    }
 
     suspend fun powerServer(id: String, state: String): Server? {
         return if (isDemo) {
